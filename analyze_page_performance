@@ -1,0 +1,326 @@
+import os
+import sys
+import base64
+import webbrowser
+from datetime import datetime
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# ---------- User paths (edit if needed) ----------
+HTTP_CSV = r"C:\Users\Saravanakumar\http_data_manual.csv"
+HTTPS_CSV = r"C:\Users\Saravanakumar\https_data_manual.csv"
+PNG_OUT  = r"C:\Users\Saravanakumar\http_data_manual.png"
+HTML_OUT = r"C:\Users\Saravanakumar\http_performance_report.html"
+# -------------------------------------------------
+
+
+def file_exists(path):
+    try:
+        return os.path.isfile(path)
+    except Exception:
+        return False
+
+
+def human_bytes(n):
+    try:
+        n = float(n)
+    except:
+        return "0 B"
+    units = ["B", "KB", "MB", "GB", "TB"]
+    i = 0
+    while n >= 1024 and i < len(units) - 1:
+        n /= 1024.0
+        i += 1
+    return f"{n:.1f} {units[i]}"
+
+
+# === Smart CSV Reader (auto-detect encoding, skip bad lines) ===
+def read_csv_auto(path):
+    """Try reading with utf-8, then utf-16, then latin-1. Skip bad lines if any."""
+    last_error = None
+    for enc in ["utf-8-sig", "utf-16", "latin-1"]:
+        try:
+            return pd.read_csv(path, encoding=enc, on_bad_lines="skip")
+        except Exception as e:
+            last_error = e
+            continue
+    raise RuntimeError(
+        f"Could not decode CSV file '{path}' using UTF-8, UTF-16, or Latin-1 encodings.\nLast error: {last_error}"
+    )
+
+
+def load_http_csv(path):
+    if not file_exists(path):
+        return pd.DataFrame()
+    cols_possible = [
+        "frame.number", "frame.time_epoch", "ip.src", "ip.dst",
+        "http.host", "http.request.full_uri", "http.response.code", "http.content_length"
+    ]
+    df = read_csv_auto(path)
+    lower_map = {c.lower(): c for c in df.columns}
+    rename = {}
+    for c in cols_possible:
+        lc = c.lower()
+        if lc in lower_map:
+            rename[lower_map[lc]] = c
+    if rename:
+        df = df.rename(columns=rename)
+    for c in cols_possible:
+        if c not in df.columns:
+            df[c] = pd.NA
+    df["frame.time_epoch"] = pd.to_numeric(df["frame.time_epoch"], errors="coerce")
+    for c in ["http.content_length", "http.response.code"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype(int)
+    return df
+
+
+def load_https_csv(path):
+    if not file_exists(path):
+        return pd.DataFrame()
+    df = read_csv_auto(path)
+    lower_map = {c.lower(): c for c in df.columns}
+    rename = {}
+    canonical = {
+        "frame.number": "frame.number",
+        "frame.time_epoch": "frame.time_epoch",
+        "ip.src": "ip.src",
+        "ip.dst": "ip.dst",
+        "tls.handshake.extensions_server_name": "tls.sni",
+        "tls.handshake.version": "tls.handshake.version",
+        "tls.record.version": "tls.record.version",
+    }
+    for k in canonical.keys():
+        if k in lower_map:
+            rename[lower_map[k]] = canonical[k]
+    df = df.rename(columns=rename)
+    for c in canonical.values():
+        if c not in df.columns:
+            df[c] = pd.NA
+    df["frame.time_epoch"] = pd.to_numeric(df["frame.time_epoch"], errors="coerce")
+    return df
+
+
+def summarize_http(df_http):
+    if df_http.empty:
+        return {"total_http_packets": 0, "total_http_requests": 0, "load_window_s": 0.0,
+                "total_content_len": 0, "largest": [], "hosts": set(),
+                "first_time": None, "last_time": None}
+
+    total_pkts = len(df_http)
+    total_reqs = df_http["http.request.full_uri"].notna().sum()
+    times = df_http["frame.time_epoch"].dropna()
+    first_t = times.min() if len(times) else None
+    last_t = times.max() if len(times) else None
+    load_window = (last_t - first_t) if (first_t is not None and last_t is not None) else 0.0
+    total_len = int(df_http["http.content_length"].fillna(0).sum())
+
+    tmp = df_http.copy()
+    tmp["cl"] = pd.to_numeric(tmp["http.content_length"], errors="coerce").fillna(0).astype(int)
+    tmp = tmp[tmp["http.request.full_uri"].notna()]
+    top = (
+        tmp.sort_values("cl", ascending=False)
+           .loc[:, ["http.request.full_uri", "cl"]]
+           .dropna()
+           .head(10)
+           .values.tolist()
+    )
+
+    hosts = set([h for h in df_http["http.host"].dropna().unique()])
+
+    return {"total_http_packets": int(total_pkts),
+            "total_http_requests": int(total_reqs),
+            "load_window_s": float(load_window),
+            "total_content_len": int(total_len),
+            "largest": top,
+            "hosts": hosts,
+            "first_time": first_t,
+            "last_time": last_t}
+
+
+def summarize_https(df_https):
+    if df_https.empty:
+        return {"handshakes": 0, "unique_hosts": 0, "hosts": set(),
+                "tls_versions": {}, "first_time": None, "last_time": None}
+
+    handshakes = len(df_https)
+    sni_hosts = set([h for h in df_https["tls.sni"].dropna().unique()])
+    tls_counts = (df_https["tls.handshake.version"]
+                  .fillna("unknown")
+                  .astype(str)
+                  .value_counts()
+                  .to_dict())
+
+    times = df_https["frame.time_epoch"].dropna()
+    first_t = times.min() if len(times) else None
+    last_t = times.max() if len(times) else None
+
+    return {"handshakes": int(handshakes),
+            "unique_hosts": len(sni_hosts),
+            "hosts": sni_hosts,
+            "tls_versions": tls_counts,
+            "first_time": first_t,
+            "last_time": last_t}
+
+
+def detect_warnings(http_summary, https_summary):
+    warnings = []
+    if http_summary["total_http_requests"] > 0:
+        warnings.append("⚠️ Plain HTTP detected: Traffic is unencrypted and vulnerable to interception. Consider upgrading endpoints to HTTPS.")
+    if http_summary["total_http_packets"] > 0 and https_summary["handshakes"] > 0:
+        warnings.append("⚠️ Mixed content: Both HTTP and HTTPS observed. This can cause security warnings and allow sniffing of HTTP portions.")
+    weak_tls = []
+    for ver, count in https_summary["tls_versions"].items():
+        v = str(ver).lower()
+        if "0301" in v or "0302" in v:
+            weak_tls.append(f"{ver} ({count})")
+    if weak_tls:
+        warnings.append("⚠️ Weak TLS versions detected: " + ", ".join(weak_tls) + ". Prefer TLS 1.2+ (0303/0304).")
+    return warnings
+
+
+def plot_http_timeline(df_http, first_time, out_path):
+    if df_http.empty or first_time is None:
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except:
+            pass
+        return None
+
+    # Use only rows with URIs (requests)
+    if "http.request.full_uri" not in df_http.columns:
+        print("⚠️ No 'http.request.full_uri' column found in CSV — skipping chart.")
+        return None
+
+    reqs = df_http[df_http["http.request.full_uri"].notna()].copy()
+    if reqs.empty:
+        print("⚠️ No valid HTTP requests found for timeline chart.")
+        return None
+
+    reqs["t"] = pd.to_numeric(reqs["frame.time_epoch"], errors="coerce")
+    reqs = reqs.dropna(subset=["t"])
+    reqs["dt"] = reqs["t"] - first_time
+    reqs = reqs.sort_values("dt")
+
+    # Clean URLs for plotting
+    reqs["url_clean"] = reqs["http.request.full_uri"].astype(str).str.slice(0, 80)
+
+    plt.figure(figsize=(10, max(4, min(12, 0.4 * len(reqs)))))
+    plt.barh(range(len(reqs)), [0.05] * len(reqs), left=reqs["dt"])
+    plt.yticks(range(len(reqs)), reqs["url_clean"], fontsize=8)
+    plt.xlabel("Time since first HTTP packet (s)")
+    plt.title("HTTP Request Timeline")
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=160)
+    plt.close()
+
+    print(f"🖼️ Timeline chart saved to: {out_path}")
+    return out_path
+
+
+
+def b64_embed_image(path):
+    if not file_exists(path):
+        return ""
+    with open(path, "rb") as f:
+        b = f.read()
+    return "data:image/png;base64," + base64.b64encode(b).decode("ascii")
+
+
+def nice_time(ts):
+    if ts is None or pd.isna(ts):
+        return "—"
+    try:
+        dt = datetime.utcfromtimestamp(float(ts))
+        return dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+    except:
+        return "—"
+
+
+def write_html_report(http_sum, https_sum, warnings, png_path, html_path):
+    png_data_uri = b64_embed_image(png_path)
+    def list_items(items): return "".join(f"<li>{item}</li>" for item in items)
+
+    tls_lines = [f"{ver}: {count}" for ver, count in https_sum["tls_versions"].items()] or ["(none)"]
+    largest_lines = [f"{url} → {human_bytes(sz)}" for url, sz in http_sum["largest"]]
+
+    html = f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>Web Page Performance Report</title>
+<style>
+body{{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#222}}
+h1{{margin:0 0 8px}}h2{{margin-top:28px}}
+.muted{{color:#666}}.card{{border:1px solid #eee;border-radius:12px;padding:16px;margin:12px 0;box-shadow:0 1px 4px rgba(0,0,0,.04)}}
+ul{{margin:6px 0 0 18px}}.warn{{background:#fff5f5;border:1px solid #ffd8d8;color:#8a1f1f;padding:12px;border-radius:10px}}
+.small{{font-size:12px}}.mono{{font-family:ui-monospace,Consolas,monospace}}
+img{{max-width:100%;border:1px solid #eee;border-radius:8px}}
+</style></head><body>
+<h1>Web Page Performance Report</h1>
+<div class="muted small">Generated: {datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")} UTC</div>
+{''.join(f'<div class="warn">{w}</div>' for w in warnings)}
+<h2>HTTP Summary</h2>
+<div class="card"><b>Packets:</b> {http_sum["total_http_packets"]}, <b>Requests:</b> {http_sum["total_http_requests"]}, <b>Window:</b> {http_sum["load_window_s"]:.2f}s, <b>Size:</b> {human_bytes(http_sum["total_content_len"])}</div>
+<h2>HTTPS Summary</h2>
+<div class="card"><b>TLS Handshakes:</b> {https_sum["handshakes"]}, <b>Hosts:</b> {https_sum["unique_hosts"]}</div>
+<h2>Warnings</h2><ul>{list_items(warnings)}</ul>
+<h2>HTTP Timeline</h2>{("<img src='"+png_data_uri+"' alt='timeline'>") if png_data_uri else "<div class='muted'>(No HTTP timeline)</div>"}
+<hr><div class="small muted mono">Inputs: {HTTP_CSV} | {HTTPS_CSV}</div></body></html>"""
+    with open(html_path, "w", encoding="utf-8") as f:
+        f.write(html)
+
+
+def auto_open(path):
+    try:
+        if os.name == "nt":
+            os.startfile(path)
+        else:
+            webbrowser.open("file://" + os.path.abspath(path))
+    except Exception as e:
+        print(f"Could not auto-open {path}: {e}")
+
+
+def main():
+    print("📂 Looking for data files:")
+    print(f"   HTTP CSV : {HTTP_CSV} {'✅' if file_exists(HTTP_CSV) else '❌'}")
+    print(f"   HTTPS CSV: {HTTPS_CSV} {'✅' if file_exists(HTTPS_CSV) else '❌'}")
+
+    df_http = load_http_csv(HTTP_CSV)
+    df_https = load_https_csv(HTTPS_CSV)
+    http_sum = summarize_http(df_http)
+    https_sum = summarize_https(df_https)
+    warnings = detect_warnings(http_sum, https_sum)
+
+    print("\n=== 🌐 HTTP Summary ===")
+    print(f"Total packets: {http_sum['total_http_packets']}")
+    print(f"Requests: {http_sum['total_http_requests']}")
+    print(f"Total content: {human_bytes(http_sum['total_content_len'])}")
+    print(f"Window: {http_sum['load_window_s']:.2f}s")
+
+    print("\n=== 🔒 HTTPS Summary ===")
+    print(f"TLS handshakes: {https_sum['handshakes']}")
+    print(f"Unique SNI hosts: {https_sum['unique_hosts']}")
+    if https_sum["tls_versions"]:
+        print("TLS versions:")
+        for ver, cnt in https_sum["tls_versions"].items():
+            print(f"  {ver}: {cnt}")
+
+    if warnings:
+        print("\n=== ⚠️ Warnings ===")
+        for w in warnings:
+            print(" -", w)
+
+    png_saved = plot_http_timeline(df_http, http_sum["first_time"], PNG_OUT)
+    if png_saved:
+        print(f"\n🖼️ Chart saved: {PNG_OUT}")
+        auto_open(PNG_OUT)
+
+    write_html_report(http_sum, https_sum, warnings, PNG_OUT, HTML_OUT)
+    print(f"📑 HTML report saved: {HTML_OUT}")
+    auto_open(HTML_OUT)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ImportError:
+        print("Missing dependency. Run: pip install pandas matplotlib")
+        sys.exit(1)
